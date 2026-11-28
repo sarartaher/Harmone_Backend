@@ -71,9 +71,11 @@ The token is looked up in the `session` collection; expired or unknown tokens ge
 
 ## File uploads
 
-Images are stored on disk in `uploads/` and served at `/uploads/<filename>`.
-Limit: **5 MB**, images only (`image/*`).
+New images are stored in MongoDB with GridFS and served at `/uploads/<id>`.
+Images saved to disk in `uploads/` before this change are still served from
+there. Limit: **5 MB**, images only (`image/*`).
 The stored path is converted to a full URL using `BACKEND_URL` before being returned or saved.
+GridFS is used so uploads keep working on Vercel, where the filesystem is read-only.
 
 ## Running
 
@@ -86,5 +88,5 @@ node index.js    # plain run
 
 - `GET /events` only returns events whose `eventDate` is in the future.
 - `GET /account/events` returns **all** events (including past ones) so the manage page can list everything.
-- CORS is configured from `FRONTEND_URL`; unset it locally to allow all origins.
+- CORS allows `FRONTEND_URL` (comma-separated origins supported), the production frontend URL, localhost, and `*.vercel.app` preview deployments.
 - Better Auth needs these collections to exist in the same database: `user`, `session`, `account`.

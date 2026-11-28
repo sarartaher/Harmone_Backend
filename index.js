@@ -13,6 +13,7 @@ import {
   eventCollection,
   joinedEventsCollection,
   userCollection,
+  uploadsBucket,
 } from "./db.js";
 
 dotenv.config();
@@ -26,24 +27,39 @@ const app = express();
 app.use(express.json());
 
 // CORS configuration
+//
+// FRONTEND_URL is the source of truth: set it to the deployed frontend's
+// origin in Vercel (and to http://localhost:3000 for local dev). Several
+// origins can be supplied as a comma-separated list. The production URL and
+// localhost are kept as fallbacks so a missing env var doesn't break the site.
+const frontendOrigins = (process.env.FRONTEND_URL || "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
 
-const allowedOrigins = ["https://harmoine.vercel.app", "http://localhost:3100"];
+const allowedOrigins = [
+  ...frontendOrigins,
+  "https://harmoine.vercel.app",
+  "http://localhost:3000",
+  "http://localhost:3100",
+];
 
 app.use(
   cors({
     origin: function (origin, callback) {
-      // Allow requests without an origin
+      // Allow requests without an origin (server-to-server calls)
       if (!origin) {
         return callback(null, true);
       }
 
-      // Allow production and local frontend
+      // Explicitly allowed origins (FRONTEND_URL, production, local dev)
       if (allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
 
-      // Allow Vercel preview deployments of this project
-      if (/^https:\/\/harmoine-[a-z0-9-]+\.vercel\.app$/.test(origin)) {
+      // Allow Vercel preview/branch deployments. Their hostnames include the
+      // project name and branch, so match any *.vercel.app preview.
+      if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/.test(origin)) {
         return callback(null, true);
       }
 
@@ -67,16 +83,54 @@ if (!fs.existsSync(uploadsDir)) {
 
 app.use("/uploads", express.static(uploadsDir));
 
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadsDir);
-  },
+// Keep the uploaded image in memory, then save it to MongoDB. Writing to
+// `uploads/` would fail on Vercel because that filesystem is read-only.
+const storage = multer.memoryStorage();
 
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
+async function saveUpload(file) {
+  const stream = uploadsBucket.openUploadStream(file.originalname, {
+    metadata: { contentType: file.mimetype },
+  });
 
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  },
+  await new Promise((resolve, reject) => {
+    stream.on("error", reject);
+    stream.on("finish", resolve);
+    stream.end(file.buffer);
+  });
+
+  return `/uploads/${stream.id.toHexString()}`;
+}
+
+// New uploads are served from GridFS. The static middleware above still
+// serves images that were saved to disk before this change.
+app.get("/uploads/:id", async (req, res) => {
+  let id;
+
+  try {
+    id = new ObjectId(req.params.id);
+  } catch {
+    return res.status(404).send({ message: "Image not found" });
+  }
+
+  try {
+    const file = await uploadsBucket.find({ _id: id }).next();
+
+    if (!file) {
+      return res.status(404).send({ message: "Image not found" });
+    }
+
+    res.set(
+      "Content-Type",
+      file.metadata?.contentType || file.contentType || "application/octet-stream",
+    );
+    uploadsBucket.openDownloadStream(id).pipe(res);
+  } catch (error) {
+    console.log("Error serving image:", error);
+
+    if (!res.headersSent) {
+      res.status(500).send({ message: "Failed to load image" });
+    }
+  }
 });
 
 const upload = multer({
@@ -189,7 +243,7 @@ app.post(
       };
 
       if (req.file) {
-        body.thumbnail = `/uploads/${req.file.filename}`;
+        body.thumbnail = await saveUpload(req.file);
       }
 
       const result = await eventCollection.insertOne(body);
@@ -342,7 +396,7 @@ app.patch(
       }
 
       if (req.file) {
-        updates.thumbnail = `${BASE_URL}/uploads/${req.file.filename}`;
+        updates.thumbnail = await saveUpload(req.file);
       }
 
       delete updates._id;
