@@ -10,6 +10,7 @@ import fs from "fs";
 import { requireAuth, requireOwnership } from "./auth-middleware.js";
 
 import {
+  db,
   eventCollection,
   joinedEventsCollection,
   userCollection,
@@ -21,6 +22,28 @@ dotenv.config();
 const PORT = process.env.PORT || 8800;
 
 const BASE_URL = process.env.BACKEND_URL || `http://localhost:${PORT}`;
+
+// Thumbnails are stored as paths like /uploads/<id>. Turn them into absolute
+// URLs so images work on every page, including the account pages.
+function withImageUrl(event) {
+  if (!event.thumbnail) return event;
+
+  return {
+    ...event,
+    thumbnail: event.thumbnail.startsWith("http")
+      ? event.thumbnail
+      : `${BASE_URL}${event.thumbnail}`,
+  };
+}
+
+// Older events have no status field. Treat past events as "past" and the rest
+// as "published" until an owner explicitly changes them.
+function withStatus(event) {
+  if (event.status) return event;
+
+  const isPast = new Date(event.eventDate).getTime() < Date.now();
+  return { ...event, status: isPast ? "past" : "published" };
+}
 
 const app = express();
 
@@ -212,10 +235,10 @@ app.get("/account/joined", requireAuth, async (req, res) => {
     const result = events.map((event) => {
       const join = joins.find((item) => item.eventId === event._id.toString());
 
-      return {
+      return withImageUrl({
         ...event,
         joinedAt: join?.joinedAt,
-      };
+      });
     });
 
     res.send(result);
@@ -300,16 +323,7 @@ app.get("/events", async (req, res) => {
       .sort({ eventDate: 1 })
       .toArray();
 
-    const eventsWithUrls = events.map((event) => ({
-      ...event,
-      thumbnail: event.thumbnail
-        ? event.thumbnail.startsWith("http")
-          ? event.thumbnail
-          : `${BASE_URL}${event.thumbnail}`
-        : event.thumbnail,
-    }));
-
-    res.send(eventsWithUrls);
+    res.send(events.map(withImageUrl));
   } catch (error) {
     console.log("Error fetching events:", error);
 
@@ -331,16 +345,7 @@ app.get("/events/recent", async (req, res) => {
       .limit(6)
       .toArray();
 
-    const eventsWithUrls = events.map((event) => ({
-      ...event,
-      thumbnail: event.thumbnail
-        ? event.thumbnail.startsWith("http")
-          ? event.thumbnail
-          : `${BASE_URL}${event.thumbnail}`
-        : event.thumbnail,
-    }));
-
-    res.send(eventsWithUrls);
+    res.send(events.map(withImageUrl));
   } catch (error) {
     console.log("Error fetching recent events:", error);
 
@@ -350,18 +355,51 @@ app.get("/events/recent", async (req, res) => {
   }
 });
 
-// Get events for the management page
+// Get one event by id (including past events, for the detail/edit pages)
 
-app.get("/account/events", async (req, res) => {
+app.get("/events/:id", async (req, res) => {
+  try {
+    const event = await eventCollection.findOne({
+      _id: new ObjectId(req.params.id),
+    });
+
+    if (!event) {
+      return res.status(404).send({ message: "Event not found" });
+    }
+
+    res.send(withImageUrl(event));
+  } catch {
+    return res.status(404).send({ message: "Event not found" });
+  }
+});
+
+// Check whether the signed-in user already joined an event
+
+app.get("/events/:id/joined", requireAuth, async (req, res) => {
+  try {
+    const existing = await joinedEventsCollection.findOne({
+      eventId: req.params.id,
+      email: req.user.email,
+    });
+
+    res.send({ joined: Boolean(existing) });
+  } catch (error) {
+    console.log("Error checking join status:", error);
+
+    res.status(500).send({ message: "Failed to check join status" });
+  }
+});
+
+// Get events for the management page (only events owned by the user)
+
+app.get("/account/events", requireAuth, async (req, res) => {
   try {
     const category = req.query.category;
 
-    let filter = {};
+    const filter = { createdByEmail: req.user.email };
 
     if (category && category !== "all") {
-      filter = {
-        eventType: category,
-      };
+      filter.eventType = category;
     }
 
     const events = await eventCollection
@@ -369,7 +407,18 @@ app.get("/account/events", async (req, res) => {
       .sort({ eventDate: 1 })
       .toArray();
 
-    res.send(events);
+    // Build the extra fields the manage table shows.
+    const result = await Promise.all(
+      events.map(async (event) => {
+        const attendees = await joinedEventsCollection.countDocuments({
+          eventId: event._id.toString(),
+        });
+
+        return withStatus(withImageUrl({ ...event, attendees }));
+      }),
+    );
+
+    res.send(result);
   } catch (error) {
     console.log("Error fetching managed events:", error);
 
@@ -511,6 +560,30 @@ app.patch("/account/profile", requireAuth, async (req, res) => {
     res.status(500).send({
       message: "Failed to update profile",
     });
+  }
+});
+
+// Newsletter subscription
+
+app.post("/subscribe", async (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+
+  if (!email.includes("@") || !email.includes(".")) {
+    return res.status(400).send({ message: "Enter a valid email address" });
+  }
+
+  try {
+    await db.collection("subscribers").updateOne(
+      { email },
+      { $setOnInsert: { email, createdAt: new Date() } },
+      { upsert: true },
+    );
+
+    res.send({ message: "Subscribed successfully" });
+  } catch (error) {
+    console.log("Error subscribing:", error);
+
+    res.status(500).send({ message: "Failed to subscribe" });
   }
 });
 
